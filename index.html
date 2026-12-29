@@ -31,7 +31,7 @@
   .err { color:var(--bad); font-weight:600; }
   .okc { color:var(--ok); font-weight:600; }
   #reader { width:100%; border-radius:8px; overflow:hidden; background:#000; margin-bottom:10px; }
-  #reader:empty { display:none; }
+  #reader:empty { margin:0; }
   .chip { display:none; margin-top:8px; padding:10px; border:1px dashed var(--warn); border-radius:8px; font-size:14px; }
   .chip button { margin-left:6px; }
   .stat { display:flex; gap:14px; font-size:13px; color:var(--mute); }
@@ -79,6 +79,7 @@
     <section class="card">
       <div id="reader"></div>
       <button id="btnCam" class="alt">Open camera</button>
+      <div class="hint" id="camMsg"></div>
       <div class="hint">Hold the box over one barcode at a time: item first, then lot.</div>
       <div class="chip" id="chip"></div>
 
@@ -242,22 +243,45 @@ function onCode(raw) {
   $('useItem').onclick = function () { setItem(t); c.style.display = 'none'; };
 }
 
+function camFail(e) {
+  var t = String((e && (e.name || e.message)) || e || '');
+  var why = 'Camera could not start (' + t + ').';
+  if (!window.isSecureContext) why = 'The camera only works on an https link. Open the GitHub Pages link, not a saved file.';
+  else if (/NotAllowed|Permission|denied/i.test(t)) why = 'Camera access is blocked for this page. Allow the camera in the browser site settings, then reload.';
+  else if (/NotFound|no camera|Requested device/i.test(t)) why = 'No camera was found on this device. Open the link on a phone.';
+  else if (/NotReadable|in use|Could not start video/i.test(t)) why = 'The camera is being used by another app. Close it and try again.';
+  $('camMsg').className = 'hint err'; $('camMsg').textContent = why;
+  $('btnCam').disabled = false; $('btnCam').textContent = 'Open camera'; S.camOn = false;
+}
+
 function toggleCam() {
+  var msg = $('camMsg'); msg.className = 'hint'; msg.textContent = '';
   if (S.camOn) {
-    S.cam.stop().then(function () { S.cam.clear(); S.camOn = false; $('btnCam').textContent = 'Open camera'; }).catch(function () {});
+    S.cam.stop().then(function () { S.cam.clear(); S.camOn = false; $('btnCam').textContent = 'Open camera'; }).catch(function () { S.camOn = false; $('btnCam').textContent = 'Open camera'; });
     return;
   }
-  if (!window.Html5Qrcode) { $('saveMsg').textContent = 'Scanner library did not load. Check the connection and reload.'; return; }
+  if (!window.Html5Qrcode) { msg.className = 'hint err'; msg.textContent = 'The scanner library did not load. Check the internet connection and reload the page.'; return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { camFail('This browser does not give web pages camera access. Open the link in Chrome or Safari itself, not inside WhatsApp or another app'); return; }
   var F = Html5QrcodeSupportedFormats;
-  S.cam = new Html5Qrcode('reader', {
-    formatsToSupport: [F.CODE_128, F.CODE_39, F.CODE_93, F.EAN_13, F.ITF, F.QR_CODE],
-    experimentalFeatures: { useBarCodeDetectorIfSupported: true }
+  var cfg = { fps: 12, qrbox: function (w, h) { return { width: Math.max(60, Math.floor(w * 0.9)), height: Math.max(60, Math.floor(h * 0.3)) }; } };
+  function make() {
+    $('reader').innerHTML = '';
+    S.cam = new Html5Qrcode('reader', {
+      formatsToSupport: [F.CODE_128, F.CODE_39, F.CODE_93, F.EAN_13, F.ITF, F.QR_CODE],
+      experimentalFeatures: { useBarCodeDetectorIfSupported: true }
+    });
+  }
+  function ok() { S.camOn = true; $('btnCam').disabled = false; $('btnCam').textContent = 'Close camera'; }
+  $('btnCam').disabled = true; $('btnCam').textContent = 'Starting camera...';
+  make();
+  S.cam.start({ facingMode: 'environment' }, cfg, onCode, function () {}).then(ok).catch(function (first) {
+    /* second try: pick a camera by id (the last one listed is normally the back camera) */
+    Html5Qrcode.getCameras().then(function (list) {
+      if (!list || !list.length) { camFail(first); return; }
+      make();
+      S.cam.start(list[list.length - 1].id, cfg, onCode, function () {}).then(ok).catch(camFail);
+    }).catch(function () { camFail(first); });
   });
-  S.cam.start({ facingMode: 'environment' },
-    { fps: 12, qrbox: function (w, h) { return { width: Math.floor(w * 0.9), height: Math.max(70, Math.floor(h * 0.3)) }; } },
-    onCode, function () {})
-    .then(function () { S.camOn = true; $('btnCam').textContent = 'Close camera'; })
-    .catch(function (e) { $('saveMsg').innerHTML = '<span class="err">Camera could not start: ' + esc(e) + '. Allow camera access for this page.</span>'; });
 }
 
 /* ---------- save, queue, void ---------- */
