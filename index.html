@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>NCC Count Scanner</title>
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<style>
+  :root { --ink:#16242f; --mute:#5d6b76; --line:#d5dce1; --bg:#f3f5f7; --card:#fff; --brand:#0b5d7a; --ok:#1b7f4b; --warn:#b26a00; --bad:#b3261e; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.4 -apple-system,"Segoe UI",Roboto,Arial,sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:var(--brand); color:#fff; padding:12px 16px; display:flex; justify-content:space-between; align-items:center; }
+  header h1 { font-size:17px; margin:0; font-weight:600; }
+  header small { opacity:.85; font-size:12px; }
+  main { padding:12px; max-width:560px; margin:0 auto; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:12px; }
+  label { display:block; font-size:13px; color:var(--mute); margin:10px 0 4px; }
+  label:first-child { margin-top:0; }
+  input, select, button { font:inherit; }
+  input, select { width:100%; padding:12px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); }
+  input:focus, select:focus { outline:2px solid var(--brand); outline-offset:1px; }
+  .row { display:flex; gap:10px; }
+  .row > div { flex:1; min-width:0; }
+  button { border:0; border-radius:8px; padding:13px 14px; font-weight:600; background:var(--brand); color:#fff; width:100%; }
+  button.alt { background:#fff; color:var(--brand); border:1px solid var(--brand); }
+  button.small { width:auto; padding:6px 10px; font-size:13px; }
+  button:disabled { opacity:.5; }
+  .hint { font-size:13px; color:var(--mute); margin-top:6px; min-height:18px; }
+  .desc { font-size:14px; margin-top:6px; min-height:20px; }
+  .flag { color:var(--warn); font-weight:600; }
+  .err { color:var(--bad); font-weight:600; }
+  .okc { color:var(--ok); font-weight:600; }
+  #reader { width:100%; border-radius:8px; overflow:hidden; background:#000; margin-bottom:10px; }
+  #reader:empty { display:none; }
+  .chip { display:none; margin-top:8px; padding:10px; border:1px dashed var(--warn); border-radius:8px; font-size:14px; }
+  .chip button { margin-left:6px; }
+  .stat { display:flex; gap:14px; font-size:13px; color:var(--mute); }
+  .stat b { color:var(--ink); }
+  ul { list-style:none; margin:0; padding:0; }
+  li { border-top:1px solid var(--line); padding:9px 0; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:14px; }
+  li:first-child { border-top:0; }
+  li .l2 { color:var(--mute); font-size:12px; }
+  .hide { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <div><h1 id="title">Count Scanner</h1><small id="who"></small></div>
+  <button class="small alt hide" id="btnOut">Change user</button>
+</header>
+<main>
+
+  <section class="card" id="login">
+    <label for="counter">Your name or file number</label>
+    <input id="counter" autocomplete="off">
+    <label for="pin">Count PIN</label>
+    <input id="pin" type="tel" inputmode="numeric" autocomplete="off">
+    <label for="round">Count round</label>
+    <select id="round"><option value="1">1 - First count</option><option value="2">2 - Recount</option><option value="3">3 - Final recount</option></select>
+    <div class="hint err" id="loginMsg"></div>
+    <button id="btnLogin" style="margin-top:10px">Start counting</button>
+  </section>
+
+  <div id="app" class="hide">
+    <section class="card">
+      <div class="row">
+        <div>
+          <label for="sub">Subinventory</label>
+          <select id="sub"></select>
+        </div>
+        <div id="locWrap">
+          <label for="loc">Locator</label>
+          <input id="loc" list="locList" autocomplete="off" autocapitalize="characters" placeholder="e.g. A.12.B">
+          <datalist id="locList"></datalist>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div id="reader"></div>
+      <button id="btnCam" class="alt">Open camera</button>
+      <div class="hint">Hold the box over one barcode at a time: item first, then lot.</div>
+      <div class="chip" id="chip"></div>
+
+      <label for="item">Item number</label>
+      <input id="item" inputmode="numeric" autocomplete="off">
+      <div class="desc" id="itemDesc"></div>
+
+      <label for="lot">Lot</label>
+      <input id="lot" list="lotList" autocomplete="off" autocapitalize="characters">
+      <datalist id="lotList"></datalist>
+      <div class="hint" id="lotMsg"></div>
+
+      <div class="row">
+        <div>
+          <label for="qty">Quantity counted</label>
+          <input id="qty" type="number" inputmode="decimal" min="0" step="any">
+        </div>
+        <div>
+          <label>UOM</label>
+          <input id="uom" readonly tabindex="-1">
+        </div>
+      </div>
+      <label for="note">Note (optional)</label>
+      <input id="note" autocomplete="off" placeholder="damaged, mixed pallet, ...">
+      <div class="hint" id="saveMsg"></div>
+      <div class="row" style="margin-top:8px">
+        <div><button id="btnSave">Save count</button></div>
+        <div><button id="btnClear" class="alt">Clear</button></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="stat"><span>Saved by you: <b id="nSaved">0</b></span><span>Waiting to send: <b id="nPend">0</b></span></div>
+      <ul id="recent" style="margin-top:8px"></ul>
+    </section>
+  </div>
+</main>
+
+<script>
+/* ====== SET THIS: the Web app URL from Apps Script > Deploy ====== */
+var API_URL = 'https://script.google.com/macros/s/AKfycbxsVoTSbafmkPVlo-Xn3d1D3hAQJc7kfQrpibpoIt8S-ImFRyXu7UmWQglFif_p85OH/exec';
+/* ================================================================= */
+
+var $ = function (id) { return document.getElementById(id); };
+var S = { master: null, items: {}, lots: {}, cam: null, camOn: false, lastCode: '', lastAt: 0, sending: false };
+
+function store(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+function load(k, d) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } }
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+function uid() { return (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : 'id-' + Date.now() + '-' + Math.random().toString(16).slice(2); }
+function buzz() { if (navigator.vibrate) navigator.vibrate(80); }
+
+var session = load('ncc_session', null);
+var queue = load('ncc_queue', []);
+var recent = load('ncc_recent', []);
+
+/* ---------- login and master data ---------- */
+
+function applyMaster(m) {
+  S.master = m; S.items = {}; S.lots = m.lots || {};
+  (m.items || []).forEach(function (r) { S.items[r[0]] = { d: r[1], u: r[2] }; });
+  $('title').textContent = m.name || 'Count Scanner';
+  var sub = $('sub'); sub.innerHTML = '<option value="">Select</option>';
+  (m.subs || []).forEach(function (s) {
+    var o = document.createElement('option'); o.value = s.s; o.textContent = s.s + (s.d ? ' - ' + s.d : ''); sub.appendChild(o);
+  });
+  var keep = load('ncc_place', {});
+  if (keep.sub) { sub.value = keep.sub; }
+  onSub();
+  if (keep.loc) $('loc').value = keep.loc;
+}
+
+function showApp() {
+  $('login').classList.add('hide'); $('app').classList.remove('hide'); $('btnOut').classList.remove('hide');
+  $('who').textContent = session.counter + ' | round ' + session.round + (S.master && S.master.org ? ' | ' + S.master.org : '');
+  render();
+}
+
+function doLogin() {
+  var c = $('counter').value.trim(), p = $('pin').value.trim(), r = $('round').value;
+  if (!c || !p) { $('loginMsg').textContent = 'Enter your name and the PIN.'; return; }
+  $('loginMsg').textContent = 'Loading lists from the sheet...'; $('btnLogin').disabled = true;
+  fetch(API_URL + '?action=master&pin=' + encodeURIComponent(p))
+    .then(function (x) { return x.json(); })
+    .then(function (m) {
+      $('btnLogin').disabled = false;
+      if (!m.ok) { $('loginMsg').textContent = m.error || 'Could not load.'; return; }
+      session = { counter: c, pin: p, round: r }; store('ncc_session', session); store('ncc_master', m);
+      $('loginMsg').textContent = ''; applyMaster(m); showApp();
+    })
+    .catch(function () {
+      $('btnLogin').disabled = false;
+      var cached = load('ncc_master', null);
+      if (cached && session && session.pin === p) { session.counter = c; session.round = r; store('ncc_session', session); applyMaster(cached); showApp(); }
+      else { $('loginMsg').textContent = 'No connection. Connect once to load the lists.'; }
+    });
+}
+
+/* ---------- location ---------- */
+
+function subInfo() {
+  var v = $('sub').value, m = S.master;
+  if (!m) return null;
+  for (var i = 0; i < m.subs.length; i++) if (m.subs[i].s === v) return m.subs[i];
+  return null;
+}
+
+function onSub() {
+  var s = subInfo(), dl = $('locList'); dl.innerHTML = '';
+  var has = s && s.locs && s.locs.length;
+  $('locWrap').style.display = has ? '' : 'none';
+  if (!has) $('loc').value = '';
+  if (has) { var h = ''; s.locs.forEach(function (l) { h += '<option value="' + esc(l) + '">'; }); dl.innerHTML = h; }
+  store('ncc_place', { sub: $('sub').value, loc: $('loc').value });
+}
+
+/* ---------- item, lot ---------- */
+
+function setItem(code) {
+  var prev = $('item').value;
+  $('item').value = code;
+  var it = S.items[code];
+  if (it) { $('itemDesc').innerHTML = esc(it.d); $('uom').value = it.u; }
+  else if (code) { $('itemDesc').innerHTML = '<span class="flag">Item not in the Oracle list. It will be saved and flagged.</span>'; $('uom').value = ''; }
+  else { $('itemDesc').textContent = ''; $('uom').value = ''; }
+  if (prev !== code) { $('lot').value = ''; }
+  var h = ''; (S.lots[code] || []).forEach(function (l) { h += '<option value="' + esc(l) + '">'; });
+  $('lotList').innerHTML = h;
+  checkLot();
+}
+
+function checkLot() {
+  var item = $('item').value.trim(), lot = $('lot').value.trim(), list = S.lots[item] || [];
+  if (!lot) { $('lotMsg').textContent = list.length ? 'This item is lot controlled.' : ''; $('lotMsg').className = 'hint'; return; }
+  if (list.indexOf(lot) >= 0) { $('lotMsg').textContent = 'Lot found in Oracle.'; $('lotMsg').className = 'hint okc'; }
+  else { $('lotMsg').textContent = 'Lot not in the Oracle list for this item. It will be flagged.'; $('lotMsg').className = 'hint flag'; }
+}
+
+function clearEntry() {
+  setItem(''); $('lot').value = ''; $('qty').value = ''; $('note').value = ''; $('chip').style.display = 'none'; checkLot();
+}
+
+/* ---------- scanning ---------- */
+
+function onCode(raw) {
+  var t = String(raw || '').trim();
+  if (!t) return;
+  var now = Date.now();
+  if (t === S.lastCode && now - S.lastAt < 2500) return;
+  S.lastCode = t; S.lastAt = now;
+  if (/^\d{1,2}[-\/.]\d{1,2}[-\/.]\d{2,4}/.test(t)) return;           /* expiry or production date barcode */
+  var item = $('item').value.trim();
+  if (S.items[t]) { buzz(); setItem(t); $('chip').style.display = 'none'; return; }
+  if (item && (S.lots[item] || []).indexOf(t) >= 0) { buzz(); $('lot').value = t; checkLot(); $('chip').style.display = 'none'; $('qty').focus(); return; }
+  /* unknown code: could be a new lot, or the work order barcode. Let the counter decide. */
+  var c = $('chip');
+  c.innerHTML = 'Scanned <b>' + esc(t) + '</b> is not a known item or lot. ' +
+    '<button class="small alt" id="useLot">Use as lot</button><button class="small alt" id="useItem">Use as item</button>';
+  c.style.display = 'block';
+  $('useLot').onclick = function () { $('lot').value = t; checkLot(); c.style.display = 'none'; $('qty').focus(); };
+  $('useItem').onclick = function () { setItem(t); c.style.display = 'none'; };
+}
+
+function toggleCam() {
+  if (S.camOn) {
+    S.cam.stop().then(function () { S.cam.clear(); S.camOn = false; $('btnCam').textContent = 'Open camera'; }).catch(function () {});
+    return;
+  }
+  if (!window.Html5Qrcode) { $('saveMsg').textContent = 'Scanner library did not load. Check the connection and reload.'; return; }
+  var F = Html5QrcodeSupportedFormats;
+  S.cam = new Html5Qrcode('reader', {
+    formatsToSupport: [F.CODE_128, F.CODE_39, F.CODE_93, F.EAN_13, F.ITF, F.QR_CODE],
+    experimentalFeatures: { useBarCodeDetectorIfSupported: true }
+  });
+  S.cam.start({ facingMode: 'environment' },
+    { fps: 12, qrbox: function (w, h) { return { width: Math.floor(w * 0.9), height: Math.max(70, Math.floor(h * 0.3)) }; } },
+    onCode, function () {})
+    .then(function () { S.camOn = true; $('btnCam').textContent = 'Close camera'; })
+    .catch(function (e) { $('saveMsg').innerHTML = '<span class="err">Camera could not start: ' + esc(e) + '. Allow camera access for this page.</span>'; });
+}
+
+/* ---------- save, queue, void ---------- */
+
+function save() {
+  var s = subInfo(), loc = $('loc').value.trim().toUpperCase(), item = $('item').value.trim(), lot = $('lot').value.trim();
+  var qty = parseFloat($('qty').value), msg = $('saveMsg');
+  msg.className = 'hint err';
+  if (!s) { msg.textContent = 'Select the subinventory.'; return; }
+  if (s.locs.length && !loc) { msg.textContent = 'Enter the locator you are standing at.'; return; }
+  if (!item) { msg.textContent = 'Scan or type the item number.'; return; }
+  if ((S.lots[item] || []).length && !lot) { msg.textContent = 'Scan or type the lot.'; return; }
+  if (!(qty > 0)) { msg.textContent = 'Enter the quantity counted.'; return; }
+  var flags = [];
+  if (!S.items[item]) flags.push('ITEM NOT IN SYSTEM');
+  if (lot && (S.lots[item] || []).indexOf(lot) < 0) flags.push('LOT NOT IN LIST');
+  if (s.locs.length && s.locs.indexOf(loc) < 0) flags.push('LOCATOR NOT IN LIST');
+  var it = S.items[item] || { d: '', u: '' };
+  var row = { id: uid(), deviceTime: new Date().toISOString(), counter: session.counter, round: session.round, org: (S.master && S.master.org) || '',
+    sub: s.s, loc: loc, item: item, desc: it.d, lot: lot, qty: qty, uom: it.u, flag: flags.join('; '), note: $('note').value.trim() };
+  queue.push(row); store('ncc_queue', queue);
+  recent.unshift({ id: row.id, t: row.item + (row.lot ? ' / ' + row.lot : ''), q: row.qty + ' ' + row.uom, p: row.sub + (row.loc ? ' ' + row.loc : ''), f: row.flag });
+  recent = recent.slice(0, 40); store('ncc_recent', recent);
+  store('ncc_place', { sub: s.s, loc: loc });
+  store('ncc_count', load('ncc_count', 0) + 1);
+  msg.className = 'hint okc'; msg.textContent = 'Saved ' + row.item + (row.lot ? ' / ' + row.lot : '') + ' = ' + row.qty;
+  buzz(); clearEntry(); render(); flush();
+}
+
+function flush() {
+  if (S.sending || !queue.length || !session) return;
+  S.sending = true;
+  var batch = queue.slice(0, 50);
+  fetch(API_URL, { method: 'POST', body: JSON.stringify({ pin: session.pin, action: 'save', rows: batch }) })
+    .then(function (x) { return x.json(); })
+    .then(function (r) {
+      S.sending = false;
+      if (r.ok) {
+        var done = {}; (r.saved || []).forEach(function (i) { done[i] = 1; });
+        queue = queue.filter(function (q) { return !done[q.id]; }); store('ncc_queue', queue); render();
+        if (queue.length) flush();
+      } else { $('saveMsg').className = 'hint err'; $('saveMsg').textContent = 'Sheet refused the save: ' + (r.error || ''); }
+    })
+    .catch(function () { S.sending = false; render(); });
+}
+
+function voidScan(id) {
+  if (!confirm('Cancel this count line?')) return;
+  var inQ = queue.some(function (q) { return q.id === id; });
+  function drop() { recent = recent.filter(function (r) { return r.id !== id; }); store('ncc_recent', recent); store('ncc_count', Math.max(0, load('ncc_count', 0) - 1)); render(); }
+  if (inQ) { queue = queue.filter(function (q) { return q.id !== id; }); store('ncc_queue', queue); drop(); return; }
+  fetch(API_URL, { method: 'POST', body: JSON.stringify({ pin: session.pin, action: 'void', scanId: id }) })
+    .then(function (x) { return x.json(); })
+    .then(function (r) { if (r.ok && r.voided) drop(); else alert('Could not cancel it. Tell the count supervisor.'); })
+    .catch(function () { alert('No connection. Try again when online.'); });
+}
+
+function render() {
+  var pend = {}; queue.forEach(function (q) { pend[q.id] = 1; });
+  $('nSaved').textContent = load('ncc_count', 0); $('nPend').textContent = queue.length;
+  var h = '';
+  recent.forEach(function (r) {
+    h += '<li><div><div>' + esc(r.t) + ' <b>' + esc(r.q) + '</b></div><div class="l2">' + esc(r.p) + (pend[r.id] ? ' | waiting to send' : ' | sent') +
+      (r.f ? ' | <span class="flag">' + esc(r.f) + '</span>' : '') + '</div></div><button class="small alt" data-void="' + esc(r.id) + '">Cancel</button></li>';
+  });
+  $('recent').innerHTML = h;
+}
+
+/* ---------- wiring ---------- */
+
+$('btnLogin').onclick = doLogin;
+$('btnOut').onclick = function () { if (S.camOn) toggleCam(); $('app').classList.add('hide'); $('login').classList.remove('hide'); $('btnOut').classList.add('hide'); };
+$('sub').onchange = function () { $('loc').value = ''; onSub(); };
+$('loc').onchange = function () { $('loc').value = $('loc').value.trim().toUpperCase(); store('ncc_place', { sub: $('sub').value, loc: $('loc').value }); };
+$('item').onchange = function () { setItem($('item').value.trim()); };
+$('lot').oninput = checkLot;
+$('btnCam').onclick = toggleCam;
+$('btnSave').onclick = save;
+$('btnClear').onclick = clearEntry;
+$('recent').onclick = function (e) { var id = e.target && e.target.getAttribute('data-void'); if (id) voidScan(id); };
+window.addEventListener('online', flush);
+setInterval(flush, 20000);
+
+if (session) { $('counter').value = session.counter; $('round').value = session.round; }
+if (API_URL.indexOf('http') !== 0) { $('loginMsg').textContent = 'Setup: the Web app URL has not been set in this page yet.'; $('btnLogin').disabled = true; }
+</script>
+</body>
+</html>
