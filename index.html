@@ -77,6 +77,11 @@
           <datalist id="locList"></datalist>
         </div>
       </div>
+      <div class="row" id="locNav" style="margin-top:8px">
+        <div><button id="btnPrev" class="alt">&lsaquo; Previous locator</button></div>
+        <div><button id="btnNext" class="alt">Next locator &rsaquo;</button></div>
+      </div>
+      <div class="hint" id="locMsg"></div>
     </section>
 
     <section class="card">
@@ -100,6 +105,7 @@
         <div>
           <label for="qty">Quantity counted</label>
           <input id="qty" type="number" inputmode="decimal" min="0" step="any">
+          <button id="btnSame" class="small alt hide" style="margin-top:6px"></button>
         </div>
         <div>
           <label>UOM</label>
@@ -128,7 +134,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbxsVoTSbafmkPVlo-Xn3d1D3h
 /* ================================================================= */
 
 var $ = function (id) { return document.getElementById(id); };
-var S = { master: null, items: {}, lots: {}, cam: null, camOn: false, lastCode: '', lastAt: 0, sending: false };
+var S = { master: null, items: {}, lots: {}, oh: {}, locFromOracle: false, cam: null, camOn: false, lastCode: '', lastAt: 0, sending: false };
 
 function store(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 function load(k, d) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } }
@@ -143,7 +149,7 @@ var recent = load('ncc_recent', []);
 /* ---------- login and master data ---------- */
 
 function applyMaster(m) {
-  S.master = m; S.items = {}; S.lots = m.lots || {};
+  S.master = m; S.items = {}; S.lots = m.lots || {}; S.oh = m.oh || {};
   (m.items || []).forEach(function (r) { S.items[r[0]] = { d: r[1], u: r[2] }; });
   $('title').textContent = m.name || 'Count Scanner';
   var sub = $('sub'); sub.innerHTML = '<option value="">Select</option>';
@@ -162,23 +168,42 @@ function showApp() {
   render();
 }
 
-function doLogin() {
-  var c = $('counter').value.trim(), p = $('pin').value.trim(), r = $('round').value;
-  if (!c || !p) { $('loginMsg').textContent = 'Enter your name and the PIN.'; return; }
-  $('loginMsg').textContent = 'Loading lists from the sheet...'; $('btnLogin').disabled = true;
-  fetch(API_URL + '?action=master&pin=' + encodeURIComponent(p))
+function refreshMaster(silent) {
+  return fetch(API_URL + '?action=master&pin=' + encodeURIComponent(session.pin))
     .then(function (x) { return x.json(); })
     .then(function (m) {
+      if (!m.ok) return m;
+      store('ncc_master', m);
+      var keepItem = $('item').value, keepLot = $('lot').value, keepLoc = $('loc').value;
+      applyMaster(m);
+      if (silent) { if (keepLoc) $('loc').value = keepLoc; if (keepItem) { setItem(keepItem); $('lot').value = keepLot; checkLot(); } }
+      $('who').textContent = session.counter + ' | round ' + session.round + (m.org ? ' | ' + m.org : '');
+      return m;
+    });
+}
+
+function doLogin() {
+  var c = $('counter').value.trim(), p = $('pin').value.trim(), r = $('round').value, msg = $('loginMsg');
+  if (!c || !p) { msg.className = 'hint err'; msg.textContent = 'Enter your name and the PIN.'; return; }
+  var cached = load('ncc_master', null);
+  if (cached && session && session.pin === p) {
+    /* this phone already has the lists: start at once and refresh them in the background */
+    session.counter = c; session.round = r; store('ncc_session', session);
+    msg.textContent = ''; applyMaster(cached); showApp(); refreshMaster(true).catch(function () {});
+    return;
+  }
+  msg.className = 'hint'; msg.textContent = 'Loading the item, lot and locator lists. The first time on a phone can take up to 20 seconds...';
+  $('btnLogin').disabled = true;
+  session = { counter: c, pin: p, round: r };
+  refreshMaster(false)
+    .then(function (m) {
       $('btnLogin').disabled = false;
-      if (!m.ok) { $('loginMsg').textContent = m.error || 'Could not load.'; return; }
-      session = { counter: c, pin: p, round: r }; store('ncc_session', session); store('ncc_master', m);
-      $('loginMsg').textContent = ''; applyMaster(m); showApp();
+      if (!m.ok) { session = load('ncc_session', null); msg.className = 'hint err'; msg.textContent = m.error || 'Could not load.'; return; }
+      store('ncc_session', session); msg.textContent = ''; showApp();
     })
     .catch(function () {
-      $('btnLogin').disabled = false;
-      var cached = load('ncc_master', null);
-      if (cached && session && session.pin === p) { session.counter = c; session.round = r; store('ncc_session', session); applyMaster(cached); showApp(); }
-      else { $('loginMsg').textContent = 'No connection. Connect once to load the lists.'; }
+      $('btnLogin').disabled = false; session = load('ncc_session', null);
+      msg.className = 'hint err'; msg.textContent = 'No connection. Connect once to load the lists.';
     });
 }
 
@@ -194,10 +219,59 @@ function subInfo() {
 function onSub() {
   var s = subInfo(), dl = $('locList'); dl.innerHTML = '';
   var has = s && s.locs && s.locs.length;
-  $('locWrap').style.display = has ? '' : 'none';
+  $('locWrap').style.display = has ? '' : 'none'; $('locNav').style.display = has ? '' : 'none'; $('locMsg').textContent = '';
   if (!has) $('loc').value = '';
   if (has) { var h = ''; s.locs.forEach(function (l) { h += '<option value="' + esc(l) + '">'; }); dl.innerHTML = h; }
   store('ncc_place', { sub: $('sub').value, loc: $('loc').value });
+}
+
+/* ---------- locator helpers ---------- */
+
+var counted = load('ncc_counted', {});          /* lines saved from this phone, by round|sub|loc and by round|sub|loc|item|lot */
+var lastQty = load('ncc_lastqty', {});
+
+function oracleLocs(sub, item, lot) {           /* locators Oracle shows for this lot in this subinventory */
+  var out = [];
+  (S.oh[item + '|' + (lot || '')] || []).forEach(function (v) { var p = v.split('|'); if (p[0] === sub && p[1]) out.push(p[1]); });
+  return out;
+}
+function oracleSubs(item, lot) {
+  var out = [];
+  (S.oh[item + '|' + (lot || '')] || []).forEach(function (v) { var p = v.split('|')[0]; if (out.indexOf(p) < 0) out.push(p); });
+  return out;
+}
+
+function setLoc(v, fromOracle) {
+  $('loc').value = v; S.locFromOracle = !!fromOracle;
+  store('ncc_place', { sub: $('sub').value, loc: fromOracle ? '' : v });
+}
+
+/* when the counter has not entered a locator, take it from Oracle if Oracle has exactly one for this lot */
+function assistLocator() {
+  var s = subInfo(), item = $('item').value.trim(), lot = $('lot').value.trim(), msg = $('locMsg');
+  if (!s || !s.locs.length || !item) return;
+  if ((S.lots[item] || []).length && !lot) return;
+  var locs = oracleLocs(s.s, item, lot), cur = $('loc').value.trim();
+  if (cur && !S.locFromOracle) return;                                   /* the counter's own locator always wins */
+  if (locs.length === 1) { setLoc(locs[0], true); msg.className = 'hint okc'; msg.textContent = 'Locator ' + locs[0] + ' filled from Oracle. Change it if the pallet is somewhere else.'; }
+  else if (locs.length > 1) { setLoc('', false); msg.className = 'hint flag'; msg.textContent = 'Oracle has this lot in ' + locs.length + ' locators. Enter the locator you are standing at.'; }
+  else { setLoc('', false); msg.className = 'hint flag'; msg.textContent = 'Oracle has no locator for this lot here. Enter the locator you are standing at.'; }
+}
+
+function stepLoc(dir) {
+  var s = subInfo(); if (!s || !s.locs.length) return;
+  var cur = $('loc').value.trim().toUpperCase(), i = s.locs.indexOf(cur), msg = $('locMsg');
+  if (dir > 0 && i >= 0 && !S.locFromOracle && !counted[session.round + '|' + s.s + '|' + cur]) {
+    if (confirm('Nothing was saved at ' + cur + '. Record it as an EMPTY location?')) pushRow({ sub: s.s, loc: cur, item: '', desc: '', lot: '', qty: 0, uom: '', flag: 'EMPTY LOCATION', note: '' }, 'Empty location');
+  }
+  var n = i < 0 ? 0 : Math.min(s.locs.length - 1, Math.max(0, i + dir));
+  setLoc(s.locs[n], false); msg.className = 'hint'; msg.textContent = 'Now counting locator ' + s.locs[n] + '.';
+}
+
+function showSame() {
+  var item = $('item').value.trim(), b = $('btnSame'), q = lastQty[item];
+  if (item && q) { b.textContent = 'Same as last pallet: ' + q; b.classList.remove('hide'); b.onclick = function () { $('qty').value = q; }; }
+  else b.classList.add('hide');
 }
 
 /* ---------- item, lot ---------- */
@@ -212,7 +286,7 @@ function setItem(code) {
   if (prev !== code) { $('lot').value = ''; }
   var h = ''; (S.lots[code] || []).forEach(function (l) { h += '<option value="' + esc(l) + '">'; });
   $('lotList').innerHTML = h;
-  checkLot();
+  checkLot(); showSame();
 }
 
 function checkLot() {
@@ -224,6 +298,7 @@ function checkLot() {
 
 function clearEntry() {
   setItem(''); $('lot').value = ''; $('qty').value = ''; $('note').value = ''; $('chip').style.display = 'none'; checkLot();
+  if (S.locFromOracle) { setLoc('', false); $('locMsg').textContent = ''; }
 }
 
 /* ---------- scanning ---------- */
@@ -286,15 +361,22 @@ function onCode(raw) {
   var now = Date.now();
   var again = (t === S.lastCode && now - S.lastAt < 2500);
   var item = $('item').value.trim();
+  var si = subInfo(), tu = t.toUpperCase();
+  if (si && si.locs.indexOf(tu) >= 0) {                                 /* a locator label on the rack */
+    if (again) return;
+    S.lastCode = t; S.lastAt = now; setLoc(tu, false); hit('Locator ' + tu + ' set.'); $('locMsg').textContent = ''; return;
+  }
   if (S.items[t]) {
     if (again || t === item) return;
     S.lastCode = t; S.lastAt = now;
-    setItem(t); $('chip').style.display = 'none'; hit('Item ' + t + ' read. Now scan the lot.'); return;
+    setItem(t); $('chip').style.display = 'none';
+    if ((S.lots[t] || []).length) hit('Item ' + t + ' read. Now scan the lot.'); else { hit('Item ' + t + ' read. Enter the quantity.'); assistLocator(); }
+    return;
   }
   if (item && (S.lots[item] || []).indexOf(t) >= 0) {
     if (again || t === $('lot').value.trim()) return;
     S.lastCode = t; S.lastAt = now;
-    $('lot').value = t; checkLot(); $('chip').style.display = 'none'; hit('Lot ' + t + ' read. Enter the quantity.');
+    $('lot').value = t; checkLot(); $('chip').style.display = 'none'; hit('Lot ' + t + ' read. Enter the quantity.'); assistLocator();
     $('qty').scrollIntoView({ block: 'center' }); $('qty').focus(); return;
   }
   if (looksLikeDate(t)) return;                                     /* expiry or production date barcode */
@@ -306,7 +388,7 @@ function onCode(raw) {
   c.innerHTML = 'Scanned <b>' + esc(t) + '</b> is not a known item or lot. ' +
     '<button class="small alt" id="useLot">Use as lot</button><button class="small alt" id="useItem">Use as item</button>';
   c.style.display = 'block';
-  $('useLot').onclick = function () { $('lot').value = t; checkLot(); c.style.display = 'none'; $('qty').focus(); };
+  $('useLot').onclick = function () { $('lot').value = t; checkLot(); assistLocator(); c.style.display = 'none'; $('qty').focus(); };
   $('useItem').onclick = function () { setItem(t); c.style.display = 'none'; };
 }
 
@@ -389,29 +471,50 @@ function toggleCam() {
 
 /* ---------- save, queue, void ---------- */
 
+function pushRow(r, label) {
+  var row = { id: uid(), deviceTime: new Date().toISOString(), counter: session.counter, round: session.round, org: (S.master && S.master.org) || '',
+    sub: r.sub, loc: r.loc, item: r.item, desc: r.desc, lot: r.lot, qty: r.qty, uom: r.uom, flag: r.flag, note: r.note };
+  queue.push(row); store('ncc_queue', queue);
+  recent.unshift({ id: row.id, t: label || (row.item + (row.lot ? ' / ' + row.lot : '')), q: label ? '' : (row.qty + ' ' + row.uom), p: row.sub + (row.loc ? ' ' + row.loc : ''), f: label ? '' : row.flag });
+  recent = recent.slice(0, 40); store('ncc_recent', recent);
+  var k1 = row.round + '|' + row.sub + '|' + row.loc;
+  counted[k1] = (counted[k1] || 0) + 1;
+  if (row.item) { var k2 = k1 + '|' + row.item + '|' + row.lot; counted[k2] = (counted[k2] || 0) + row.qty; }
+  store('ncc_counted', counted);
+  store('ncc_count', load('ncc_count', 0) + 1);
+  render(); flush();
+  return row;
+}
+
 function save() {
   var s = subInfo(), loc = $('loc').value.trim().toUpperCase(), item = $('item').value.trim(), lot = $('lot').value.trim();
   var qty = parseFloat($('qty').value), msg = $('saveMsg');
   msg.className = 'hint err';
   if (!s) { msg.textContent = 'Select the subinventory.'; return; }
-  if (s.locs.length && !loc) { msg.textContent = 'Enter the locator you are standing at.'; return; }
   if (!item) { msg.textContent = 'Scan or type the item number.'; return; }
   if ((S.lots[item] || []).length && !lot) { msg.textContent = 'Scan or type the lot.'; return; }
+  if (s.locs.length && !loc) { msg.textContent = 'Enter the locator you are standing at.'; $('loc').focus(); return; }
   if (!(qty > 0)) { msg.textContent = 'Enter the quantity counted.'; return; }
+  var k2 = session.round + '|' + s.s + '|' + loc + '|' + item + '|' + lot;
+  if (counted[k2] && !confirm('You already saved ' + counted[k2] + ' of this lot at ' + (loc || s.s) + '. Is this another pallet?')) { msg.textContent = 'Not saved. This lot was already counted here.'; return; }
   var flags = [];
   if (!S.items[item]) flags.push('ITEM NOT IN SYSTEM');
   if (lot && (S.lots[item] || []).indexOf(lot) < 0) flags.push('LOT NOT IN LIST');
   if (s.locs.length && s.locs.indexOf(loc) < 0) flags.push('LOCATOR NOT IN LIST');
+  if (s.locs.length) {
+    var ol = oracleLocs(s.s, item, lot);
+    if (S.locFromOracle) flags.push('LOCATOR TAKEN FROM ORACLE');
+    else if (ol.length && ol.indexOf(loc) < 0) flags.push('LOCATOR DIFFERS FROM ORACLE');
+  }
+  var os = oracleSubs(item, lot);
+  if (os.length && os.indexOf(s.s) < 0) flags.push('ORACLE HAS THIS LOT IN ' + os.join(', '));
   var it = S.items[item] || { d: '', u: '' };
-  var row = { id: uid(), deviceTime: new Date().toISOString(), counter: session.counter, round: session.round, org: (S.master && S.master.org) || '',
-    sub: s.s, loc: loc, item: item, desc: it.d, lot: lot, qty: qty, uom: it.u, flag: flags.join('; '), note: $('note').value.trim() };
-  queue.push(row); store('ncc_queue', queue);
-  recent.unshift({ id: row.id, t: row.item + (row.lot ? ' / ' + row.lot : ''), q: row.qty + ' ' + row.uom, p: row.sub + (row.loc ? ' ' + row.loc : ''), f: row.flag });
-  recent = recent.slice(0, 40); store('ncc_recent', recent);
-  store('ncc_place', { sub: s.s, loc: loc });
-  store('ncc_count', load('ncc_count', 0) + 1);
-  msg.className = 'hint okc'; msg.textContent = 'Saved ' + row.item + (row.lot ? ' / ' + row.lot : '') + ' = ' + row.qty;
-  buzz(); clearEntry(); render(); flush();
+  var row = pushRow({ sub: s.s, loc: loc, item: item, desc: it.d, lot: lot, qty: qty, uom: it.u, flag: flags.join('; '), note: $('note').value.trim() });
+  lastQty[item] = qty; store('ncc_lastqty', lastQty);
+  var keepLoc = !S.locFromOracle;
+  msg.className = 'hint okc'; msg.textContent = 'Saved ' + row.item + (row.lot ? ' / ' + row.lot : '') + ' = ' + row.qty + (row.loc ? ' at ' + row.loc : '');
+  buzz(); clearEntry();
+  if (keepLoc) store('ncc_place', { sub: s.s, loc: loc });
 }
 
 function flush() {
@@ -457,8 +560,11 @@ function render() {
 
 $('btnLogin').onclick = doLogin;
 $('btnOut').onclick = function () { if (S.camOn) camStop(); $('app').classList.add('hide'); $('login').classList.remove('hide'); $('btnOut').classList.add('hide'); };
-$('sub').onchange = function () { $('loc').value = ''; onSub(); };
-$('loc').onchange = function () { $('loc').value = $('loc').value.trim().toUpperCase(); store('ncc_place', { sub: $('sub').value, loc: $('loc').value }); };
+$('sub').onchange = function () { $('loc').value = ''; S.locFromOracle = false; onSub(); };
+$('loc').onchange = function () { setLoc($('loc').value.trim().toUpperCase(), false); $('locMsg').textContent = ''; };
+$('btnPrev').onclick = function () { stepLoc(-1); };
+$('btnNext').onclick = function () { stepLoc(1); };
+$('lot').onchange = assistLocator;
 $('item').onchange = function () { setItem($('item').value.trim()); };
 $('lot').oninput = checkLot;
 $('btnCam').onclick = toggleCam;
@@ -468,8 +574,12 @@ $('recent').onclick = function (e) { var id = e.target && e.target.getAttribute(
 window.addEventListener('online', flush);
 setInterval(flush, 20000);
 
-if (session) { $('counter').value = session.counter; $('round').value = session.round; }
+if (session) { $('counter').value = session.counter; $('round').value = session.round; $('pin').value = session.pin; }
 if (API_URL.indexOf('http') !== 0) { $('loginMsg').textContent = 'Setup: the Web app URL has not been set in this page yet.'; $('btnLogin').disabled = true; }
+else if (session && load('ncc_master', null)) {
+  /* returning counter on this phone: skip the login screen */
+  applyMaster(load('ncc_master', null)); showApp(); refreshMaster(true).catch(function () {});
+}
 </script>
 </body>
 </html>
