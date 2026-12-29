@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 <title>NCC Count Scanner</title>
-<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/iife/reader/index.js"></script>
 <style>
   :root { --ink:#16242f; --mute:#5d6b76; --line:#d5dce1; --bg:#f3f5f7; --card:#fff; --brand:#0b5d7a; --ok:#1b7f4b; --warn:#b26a00; --bad:#b3261e; }
   * { box-sizing:border-box; }
@@ -30,8 +30,11 @@
   .flag { color:var(--warn); font-weight:600; }
   .err { color:var(--bad); font-weight:600; }
   .okc { color:var(--ok); font-weight:600; }
-  #reader { width:100%; border-radius:8px; overflow:hidden; background:#000; margin-bottom:10px; }
-  #reader:empty { margin:0; }
+  #camBox { position:relative; width:100%; height:48vw; max-height:270px; min-height:150px; background:#000; border-radius:8px; overflow:hidden; margin-bottom:10px; }
+  #camBox video { width:100%; height:100%; object-fit:cover; display:block; }
+  #aim { position:absolute; left:5%; right:5%; top:28%; height:44%; border:3px solid #fff; border-radius:8px; box-shadow:0 0 0 2000px rgba(0,0,0,.38); transition:border-color .15s; }
+  #aim.hit { border-color:#35d07f; }
+  #aim::after { content:""; position:absolute; left:4%; right:4%; top:50%; height:2px; background:rgba(255,60,60,.85); }
   .chip { display:none; margin-top:8px; padding:10px; border:1px dashed var(--warn); border-radius:8px; font-size:14px; }
   .chip button { margin-left:6px; }
   .stat { display:flex; gap:14px; font-size:13px; color:var(--mute); }
@@ -77,10 +80,11 @@
     </section>
 
     <section class="card">
-      <div id="reader"></div>
+      <div id="camBox" class="hide"><video id="vid" playsinline muted autoplay></video><div id="aim"></div></div>
+      <canvas id="work" class="hide"></canvas>
       <button id="btnCam" class="alt">Open camera</button>
       <div class="hint" id="camMsg"></div>
-      <div class="hint">Hold the box over one barcode at a time: item first, then lot.</div>
+      <div class="hint">Fill the white box with one barcode: item first, then lot. Keep the red line across the bars.</div>
       <div class="chip" id="chip"></div>
 
       <label for="item">Item number</label>
@@ -224,17 +228,80 @@ function clearEntry() {
 
 /* ---------- scanning ---------- */
 
+/* ---- barcode strip builder: turns a camera band into cleaned 1-D strips for the decoder ---- */
+var SCAN_SIG = [1.4, 2.4], SCAN_THR = [0.6, 0.72, 0.82, 0.88, 0.93], STRIP_H = 8, STRIP_GAP = 5, SIDE = 24;
+function buildStrips(rgba, w, h) {
+  var nStrips = 3 * SCAN_SIG.length * SCAN_THR.length;
+  var outW = w + SIDE * 2, outH = STRIP_GAP + nStrips * (STRIP_H + STRIP_GAP);
+  var out = new Uint8ClampedArray(outW * outH * 4); out.fill(255);
+  var prof = new Float32Array(w), p = new Float32Array(w), lo = new Float32Array(w), hi = new Float32Array(w);
+  var win = Math.max(31, Math.floor(w * 0.12)) | 1, half = win >> 1, strip = 0;
+  for (var b = 0; b < 3; b++) {
+    var y0 = Math.floor(h * b / 3), y1 = Math.floor(h * (b + 1) / 3), x, y, i;
+    prof.fill(0);
+    for (y = y0; y < y1; y++) { i = y * w * 4; for (x = 0; x < w; x++, i += 4) prof[x] += rgba[i] * 0.3 + rgba[i + 1] * 0.59 + rgba[i + 2] * 0.11; }
+    for (x = 0; x < w; x++) prof[x] /= (y1 - y0);
+    for (var s = 0; s < SCAN_SIG.length; s++) {
+      var sig = SCAN_SIG[s], r = Math.ceil(sig * 3), k = [], ks = 0, j;
+      for (j = -r; j <= r; j++) { var kv = Math.exp(-j * j / (2 * sig * sig)); k.push(kv); ks += kv; }
+      for (x = 0; x < w; x++) { var acc = 0; for (j = -r; j <= r; j++) { var xx = x + j; if (xx < 0) xx = 0; else if (xx >= w) xx = w - 1; acc += prof[xx] * k[j + r]; } p[x] = acc / ks; }
+      /* sliding local min and max */
+      for (x = 0; x < w; x++) { var a = x - half, e = x + half, mn = 255, mx = 0; if (a < 0) a = 0; if (e >= w) e = w - 1; for (j = a; j <= e; j += 2) { var v = p[j]; if (v < mn) mn = v; if (v > mx) mx = v; } lo[x] = mn; hi[x] = mx; }
+      for (var t = 0; t < SCAN_THR.length; t++) {
+        var thr = SCAN_THR[t], top = STRIP_GAP + strip * (STRIP_H + STRIP_GAP);
+        for (x = 0; x < w; x++) {
+          var range = hi[x] - lo[x];
+          if (range > 40 && p[x] < lo[x] + range * thr) { for (y = 0; y < STRIP_H; y++) { i = ((top + y) * outW + SIDE + x) * 4; out[i] = 0; out[i + 1] = 0; out[i + 2] = 0; } }
+        }
+        strip++;
+      }
+    }
+  }
+  return { data: out, width: outW, height: outH };
+}
+
+var audioCtx = null;
+function beep() {
+  try {
+    if (!audioCtx) return;
+    var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = 1900; g.gain.value = 0.25; o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + 0.09);
+  } catch (e) {}
+}
+function hit(text) {
+  beep(); buzz();
+  var a = $('aim'); a.classList.add('hit'); setTimeout(function () { a.classList.remove('hit'); }, 450);
+  $('camMsg').className = 'hint okc'; $('camMsg').textContent = text;
+}
+function looksLikeDate(t) {
+  if (/^\d{1,2}[-\/.]\d{1,2}[-\/.]\d{2,4}/.test(t)) return true;
+  var m = /^(\d{2})(\d{2})(20\d{2})$/.exec(t);
+  return !!(m && +m[1] >= 1 && +m[1] <= 31 && +m[2] >= 1 && +m[2] <= 12);
+}
+
 function onCode(raw) {
   var t = String(raw || '').trim();
   if (!t) return;
   var now = Date.now();
-  if (t === S.lastCode && now - S.lastAt < 2500) return;
-  S.lastCode = t; S.lastAt = now;
-  if (/^\d{1,2}[-\/.]\d{1,2}[-\/.]\d{2,4}/.test(t)) return;           /* expiry or production date barcode */
+  var again = (t === S.lastCode && now - S.lastAt < 2500);
   var item = $('item').value.trim();
-  if (S.items[t]) { buzz(); setItem(t); $('chip').style.display = 'none'; return; }
-  if (item && (S.lots[item] || []).indexOf(t) >= 0) { buzz(); $('lot').value = t; checkLot(); $('chip').style.display = 'none'; $('qty').focus(); return; }
-  /* unknown code: could be a new lot, or the work order barcode. Let the counter decide. */
+  if (S.items[t]) {
+    if (again || t === item) return;
+    S.lastCode = t; S.lastAt = now;
+    setItem(t); $('chip').style.display = 'none'; hit('Item ' + t + ' read. Now scan the lot.'); return;
+  }
+  if (item && (S.lots[item] || []).indexOf(t) >= 0) {
+    if (again || t === $('lot').value.trim()) return;
+    S.lastCode = t; S.lastAt = now;
+    $('lot').value = t; checkLot(); $('chip').style.display = 'none'; hit('Lot ' + t + ' read. Enter the quantity.');
+    $('qty').scrollIntoView({ block: 'center' }); $('qty').focus(); return;
+  }
+  if (looksLikeDate(t)) return;                                     /* expiry or production date barcode */
+  /* unknown code (new lot, or the work order barcode): must be read twice, then the counter decides */
+  if (t !== S.pendCode) { S.pendCode = t; S.pendN = 1; return; }
+  S.pendN = (S.pendN || 0) + 1;
+  if (S.pendN !== 3) return;
   var c = $('chip');
   c.innerHTML = 'Scanned <b>' + esc(t) + '</b> is not a known item or lot. ' +
     '<button class="small alt" id="useLot">Use as lot</button><button class="small alt" id="useItem">Use as item</button>';
@@ -251,37 +318,73 @@ function camFail(e) {
   else if (/NotFound|no camera|Requested device/i.test(t)) why = 'No camera was found on this device. Open the link on a phone.';
   else if (/NotReadable|in use|Could not start video/i.test(t)) why = 'The camera is being used by another app. Close it and try again.';
   $('camMsg').className = 'hint err'; $('camMsg').textContent = why;
-  $('btnCam').disabled = false; $('btnCam').textContent = 'Open camera'; S.camOn = false;
+  camStop();
+}
+
+function camStop() {
+  S.camOn = false;
+  if (S.stream) { S.stream.getTracks().forEach(function (tr) { tr.stop(); }); S.stream = null; }
+  $('vid').srcObject = null; $('camBox').classList.add('hide');
+  $('btnCam').disabled = false; $('btnCam').textContent = 'Open camera';
+}
+
+function aimRect() {
+  var v = $('vid'), box = $('camBox').getBoundingClientRect(), a = $('aim').getBoundingClientRect();
+  var vw = v.videoWidth, vh = v.videoHeight;
+  var sc = Math.max(box.width / vw, box.height / vh);
+  var ox = (vw - box.width / sc) / 2, oy = (vh - box.height / sc) / 2;
+  var r = { x: ox + (a.left - box.left) / sc, y: oy + (a.top - box.top) / sc, w: a.width / sc, h: a.height / sc };
+  r.x = Math.max(0, Math.floor(r.x)); r.y = Math.max(0, Math.floor(r.y));
+  r.w = Math.min(vw - r.x, Math.floor(r.w)); r.h = Math.min(vh - r.y, Math.floor(r.h));
+  return r;
+}
+
+var READ_OPTS = { formats: ['Code128', 'Code39', 'Code93', 'ITF', 'EAN13'], tryHarder: true, tryRotate: false, tryInvert: false, tryDownscale: false, binarizer: 'FixedThreshold', maxNumberOfSymbols: 4 };
+
+function scanTick() {
+  if (!S.camOn) return;
+  var v = $('vid'), next = function (ms) { setTimeout(scanTick, ms); };
+  if (v.readyState < 2 || !v.videoWidth) { next(120); return; }
+  try {
+    var r = aimRect();
+    if (r.w < 50 || r.h < 20) { next(150); return; }
+    var k = Math.min(2, 1900 / r.w), cw = Math.round(r.w * k), ch = Math.round(r.h * k);
+    var c = $('work'); if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
+    var ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(v, r.x, r.y, r.w, r.h, 0, 0, cw, ch);
+    var strips = buildStrips(ctx.getImageData(0, 0, cw, ch).data, cw, ch);
+    ZXingWASM.readBarcodes(new ImageData(strips.data, strips.width, strips.height), READ_OPTS).then(function (res) {
+      for (var i = 0; i < res.length; i++) if (res[i] && res[i].text) onCode(res[i].text);
+      next(40);
+    }).catch(function (e) {
+      S.readErr = (S.readErr || 0) + 1;
+      if (S.readErr === 5) { $('camMsg').className = 'hint err'; $('camMsg').textContent = 'The barcode reader could not load. Check the internet connection and reload. (' + String(e && e.message || e) + ')'; }
+      next(400);
+    });
+  } catch (e) { next(300); }
 }
 
 function toggleCam() {
   var msg = $('camMsg'); msg.className = 'hint'; msg.textContent = '';
-  if (S.camOn) {
-    S.cam.stop().then(function () { S.cam.clear(); S.camOn = false; $('btnCam').textContent = 'Open camera'; }).catch(function () { S.camOn = false; $('btnCam').textContent = 'Open camera'; });
-    return;
-  }
-  if (!window.Html5Qrcode) { msg.className = 'hint err'; msg.textContent = 'The scanner library did not load. Check the internet connection and reload the page.'; return; }
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { camFail('This browser does not give web pages camera access. Open the link in Chrome or Safari itself, not inside WhatsApp or another app'); return; }
-  var F = Html5QrcodeSupportedFormats;
-  var cfg = { fps: 12, qrbox: function (w, h) { return { width: Math.max(60, Math.floor(w * 0.9)), height: Math.max(60, Math.floor(h * 0.3)) }; } };
-  function make() {
-    $('reader').innerHTML = '';
-    S.cam = new Html5Qrcode('reader', {
-      formatsToSupport: [F.CODE_128, F.CODE_39, F.CODE_93, F.EAN_13, F.ITF, F.QR_CODE],
-      experimentalFeatures: { useBarCodeDetectorIfSupported: true }
-    });
-  }
-  function ok() { S.camOn = true; $('btnCam').disabled = false; $('btnCam').textContent = 'Close camera'; }
+  if (S.camOn) { camStop(); return; }
+  if (!window.ZXingWASM) { msg.className = 'hint err'; msg.textContent = 'The scanner library did not load. Check the internet connection and reload the page.'; return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { camFail('This browser does not give web pages camera access. Open the link in Safari or Chrome itself, not inside WhatsApp or another app'); return; }
+  try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); if (audioCtx.state === 'suspended') audioCtx.resume(); } catch (e) {}
+  try { ZXingWASM.prepareZXingModule({ fireImmediately: true }); } catch (e) {}
   $('btnCam').disabled = true; $('btnCam').textContent = 'Starting camera...';
-  make();
-  S.cam.start({ facingMode: 'environment' }, cfg, onCode, function () {}).then(ok).catch(function (first) {
-    /* second try: pick a camera by id (the last one listed is normally the back camera) */
-    Html5Qrcode.getCameras().then(function (list) {
-      if (!list || !list.length) { camFail(first); return; }
-      make();
-      S.cam.start(list[list.length - 1].id, cfg, onCode, function () {}).then(ok).catch(camFail);
-    }).catch(function () { camFail(first); });
-  });
+  navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } })
+    .then(function (stream) {
+      S.stream = stream; S.readErr = 0; S.pendCode = ''; S.lastCode = '';
+      try {
+        var tr = stream.getVideoTracks()[0], caps = tr.getCapabilities ? tr.getCapabilities() : {};
+        if (caps.focusMode && caps.focusMode.indexOf('continuous') >= 0) tr.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(function () {});
+      } catch (e) {}
+      var v = $('vid'); v.srcObject = stream; $('camBox').classList.remove('hide');
+      var p = v.play(); if (p && p.catch) p.catch(function () {});
+      S.camOn = true; $('btnCam').disabled = false; $('btnCam').textContent = 'Close camera';
+      scanTick();
+    })
+    .catch(camFail);
 }
 
 /* ---------- save, queue, void ---------- */
@@ -353,7 +456,7 @@ function render() {
 /* ---------- wiring ---------- */
 
 $('btnLogin').onclick = doLogin;
-$('btnOut').onclick = function () { if (S.camOn) toggleCam(); $('app').classList.add('hide'); $('login').classList.remove('hide'); $('btnOut').classList.add('hide'); };
+$('btnOut').onclick = function () { if (S.camOn) camStop(); $('app').classList.add('hide'); $('login').classList.remove('hide'); $('btnOut').classList.add('hide'); };
 $('sub').onchange = function () { $('loc').value = ''; onSub(); };
 $('loc').onchange = function () { $('loc').value = $('loc').value.trim().toUpperCase(); store('ncc_place', { sub: $('sub').value, loc: $('loc').value }); };
 $('item').onchange = function () { setItem($('item').value.trim()); };
