@@ -81,6 +81,10 @@
         <div><button id="btnPrev" class="alt">&lsaquo; Previous locator</button></div>
         <div><button id="btnNext" class="alt">Next locator &rsaquo;</button></div>
       </div>
+      <div id="walkWrap">
+        <label for="walk">Next locator goes</label>
+        <select id="walk"><option value="rack">Up the rack: A.1.A, A.1.B, A.1.C, then A.2.A</option><option value="level">Along the level: A.1.A, A.2.A, A.3.A</option></select>
+      </div>
       <div class="hint" id="locMsg"></div>
     </section>
 
@@ -219,7 +223,7 @@ function subInfo() {
 function onSub() {
   var s = subInfo(), dl = $('locList'); dl.innerHTML = '';
   var has = s && s.locs && s.locs.length;
-  $('locWrap').style.display = has ? '' : 'none'; $('locNav').style.display = has ? '' : 'none'; $('locMsg').textContent = '';
+  $('locWrap').style.display = has ? '' : 'none'; $('locNav').style.display = has ? '' : 'none'; $('walkWrap').style.display = has ? '' : 'none'; $('locMsg').textContent = '';
   if (!has) $('loc').value = '';
   if (has) { var h = ''; s.locs.forEach(function (l) { h += '<option value="' + esc(l) + '">'; }); dl.innerHTML = h; }
   store('ncc_place', { sub: $('sub').value, loc: $('loc').value });
@@ -227,6 +231,7 @@ function onSub() {
 
 /* ---------- locator helpers ---------- */
 
+S.lastLoc = load('ncc_lastloc', '');
 var counted = load('ncc_counted', {});          /* lines saved from this phone, by round|sub|loc and by round|sub|loc|item|lot */
 var lastQty = load('ncc_lastqty', {});
 
@@ -242,7 +247,7 @@ function oracleSubs(item, lot) {
 }
 
 function setLoc(v, fromOracle) {
-  $('loc').value = v; S.locFromOracle = !!fromOracle;
+  $('loc').value = v; S.locFromOracle = !!fromOracle; if (v) { S.lastLoc = v; store('ncc_lastloc', v); }
   store('ncc_place', { sub: $('sub').value, loc: fromOracle ? '' : v });
 }
 
@@ -258,14 +263,57 @@ function assistLocator() {
   else { setLoc('', false); msg.className = 'hint flag'; msg.textContent = 'Oracle has no locator for this lot here. Enter the locator you are standing at.'; }
 }
 
+/* locator matching: "a12b", "A-12-B" and "A 12 B" all find A.12.B */
+function locKey(v) { return String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+function resolveLoc(v) {
+  var s = subInfo(), t = String(v || '').trim().toUpperCase();
+  if (!s || !t) return t;
+  if (s.locs.indexOf(t) >= 0) return t;
+  if (!s.keyMap) { s.keyMap = {}; s.locs.forEach(function (l) { var k = locKey(l); if (!(k in s.keyMap)) s.keyMap[k] = l; }); }
+  return s.keyMap[locKey(t)] || t;
+}
+function locParts(l) { return String(l).split('.').map(function (x) { return /^\d+$/.test(x) ? Number(x) : x; }); }
+function cmpParts(a, b, order) {
+  for (var n = 0; n < order.length; n++) {
+    var x = a[order[n]], y = b[order[n]];
+    if (x === y) continue;
+    if (x === undefined) return -1; if (y === undefined) return 1;
+    if (typeof x === 'number' && typeof y === 'number') return x - y;
+    return String(x) < String(y) ? -1 : 1;
+  }
+  return 0;
+}
+/* walking order: "rack" goes up each bay (A.1.A, A.1.B, A.1.C, A.2.A); "level" goes along one level (A.1.A, A.2.A, A.3.A) */
+function walkList() {
+  var s = subInfo(); if (!s) return [];
+  var mode = $('walk').value || 'rack';
+  if (!s.walk) s.walk = {};
+  if (!s.walk[mode]) {
+    var order = mode === 'level' ? [0, 2, 1] : [0, 1, 2];
+    s.walk[mode] = s.locs.slice().sort(function (a, b) { return cmpParts(locParts(a), locParts(b), order); });
+  }
+  return s.walk[mode];
+}
+
 function stepLoc(dir) {
   var s = subInfo(); if (!s || !s.locs.length) return;
-  var cur = $('loc').value.trim().toUpperCase(), i = s.locs.indexOf(cur), msg = $('locMsg');
-  if (dir > 0 && i >= 0 && !S.locFromOracle && !counted[session.round + '|' + s.s + '|' + cur]) {
-    if (confirm('Nothing was saved at ' + cur + '. Record it as an EMPTY location?')) pushRow({ sub: s.s, loc: cur, item: '', desc: '', lot: '', qty: 0, uom: '', flag: 'EMPTY LOCATION', note: '' }, 'Empty location');
-  }
-  var n = i < 0 ? 0 : Math.min(s.locs.length - 1, Math.max(0, i + dir));
-  setLoc(s.locs[n], false); msg.className = 'hint'; msg.textContent = 'Now counting locator ' + s.locs[n] + '.';
+  var list = walkList(), order = ($('walk').value === 'level') ? [0, 2, 1] : [0, 1, 2], msg = $('locMsg');
+  /* start from what is in the box; if it is empty, from the last locator used on this phone */
+  var cur = resolveLoc($('loc').value) || S.lastLoc || '';
+  var i = list.indexOf(cur), n;
+  if (i >= 0) {
+    if (dir > 0 && $('loc').value.trim() && !S.locFromOracle && !counted[session.round + '|' + s.s + '|' + cur]) {
+      if (confirm('Nothing was saved at ' + cur + '. Record it as an EMPTY location?')) pushRow({ sub: s.s, loc: cur, item: '', desc: '', lot: '', qty: 0, uom: '', flag: 'EMPTY LOCATION', note: '' }, 'Empty location');
+    }
+    n = i + dir;
+  } else if (cur) {
+    /* a locator that is not in the Oracle list: continue from where it would sit in the sequence */
+    var cp = locParts(cur), pos = 0;
+    while (pos < list.length && cmpParts(locParts(list[pos]), cp, order) < 0) pos++;
+    n = dir > 0 ? pos : pos - 1;
+  } else n = 0;
+  n = Math.min(list.length - 1, Math.max(0, n));
+  setLoc(list[n], false); msg.className = 'hint'; msg.textContent = 'Now counting locator ' + list[n] + '.';
 }
 
 function showSame() {
@@ -380,6 +428,13 @@ function onCode(raw) {
     $('qty').scrollIntoView({ block: 'center' }); $('qty').focus(); return;
   }
   if (looksLikeDate(t)) return;                                     /* expiry or production date barcode */
+  if (si) {                                                         /* rack label printed in another style: A-12-B, A12B, FP02 A.12.B */
+    var lt = tu.indexOf(si.s.toUpperCase()) === 0 ? tu.slice(si.s.length) : tu, lr = resolveLoc(lt);
+    if (si.locs.indexOf(lr) >= 0) {
+      if (again) return;
+      S.lastCode = t; S.lastAt = now; setLoc(lr, false); hit('Locator ' + lr + ' set.'); $('locMsg').textContent = ''; return;
+    }
+  }
   /* unknown code (new lot, or the work order barcode): must be read twice, then the counter decides */
   if (t !== S.pendCode) { S.pendCode = t; S.pendN = 1; return; }
   S.pendN = (S.pendN || 0) + 1;
@@ -487,8 +542,9 @@ function pushRow(r, label) {
 }
 
 function save() {
-  var s = subInfo(), loc = $('loc').value.trim().toUpperCase(), item = $('item').value.trim(), lot = $('lot').value.trim();
+  var s = subInfo(), loc = resolveLoc($('loc').value), item = $('item').value.trim(), lot = $('lot').value.trim();
   var qty = parseFloat($('qty').value), msg = $('saveMsg');
+  if (loc) S.lastLoc = loc;
   msg.className = 'hint err';
   if (!s) { msg.textContent = 'Select the subinventory.'; return; }
   if (!item) { msg.textContent = 'Scan or type the item number.'; return; }
@@ -561,7 +617,8 @@ function render() {
 $('btnLogin').onclick = doLogin;
 $('btnOut').onclick = function () { if (S.camOn) camStop(); $('app').classList.add('hide'); $('login').classList.remove('hide'); $('btnOut').classList.add('hide'); };
 $('sub').onchange = function () { $('loc').value = ''; S.locFromOracle = false; onSub(); };
-$('loc').onchange = function () { setLoc($('loc').value.trim().toUpperCase(), false); $('locMsg').textContent = ''; };
+$('loc').onchange = function () { setLoc(resolveLoc($('loc').value), false); $('locMsg').textContent = ''; };
+$('walk').onchange = function () { store('ncc_walk', $('walk').value); };
 $('btnPrev').onclick = function () { stepLoc(-1); };
 $('btnNext').onclick = function () { stepLoc(1); };
 $('lot').onchange = assistLocator;
@@ -574,6 +631,7 @@ $('recent').onclick = function (e) { var id = e.target && e.target.getAttribute(
 window.addEventListener('online', flush);
 setInterval(flush, 20000);
 
+$('walk').value = load('ncc_walk', 'rack');
 if (session) { $('counter').value = session.counter; $('round').value = session.round; $('pin').value = session.pin; }
 if (API_URL.indexOf('http') !== 0) { $('loginMsg').textContent = 'Setup: the Web app URL has not been set in this page yet.'; $('btnLogin').disabled = true; }
 else if (session && load('ncc_master', null)) {

@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NCC locator labels</title>
+<style>
+body{font-family:Arial,Helvetica,sans-serif;margin:0;background:#f3f4f6;color:#111}
+#panel{max-width:760px;margin:16px auto;background:#fff;border-radius:10px;padding:16px 18px;box-shadow:0 1px 4px rgba(0,0,0,.15)}
+h1{font-size:20px;margin:0 0 10px}
+label{display:block;font-size:13px;margin:10px 0 3px;color:#374151}
+input,select{font-size:16px;padding:8px;width:100%;box-sizing:border-box;border:1px solid #9ca3af;border-radius:6px}
+.row{display:flex;gap:10px}.row>div{flex:1}
+button{font-size:16px;padding:10px 16px;border:0;border-radius:6px;background:#0f766e;color:#fff;margin:14px 8px 0 0}
+button.alt{background:#374151}
+#msg{margin-top:10px;font-size:14px;color:#b45309}
+#sheet{display:grid;gap:0;margin:0 auto;background:#fff}
+.lab{box-sizing:border-box;border:1px dashed #9ca3af;display:flex;flex-direction:column;align-items:center;justify-content:center;overflow:hidden;break-inside:avoid;page-break-inside:avoid}
+.lab svg{width:86%;height:46%}
+.lab .t{font-weight:bold;line-height:1}
+.lab .s{font-size:9pt;color:#374151;margin-top:1mm}
+.c3{grid-template-columns:repeat(3,70mm);width:210mm}.c3 .lab{height:37mm}.c3 .t{font-size:22pt}
+.c2{grid-template-columns:repeat(2,105mm);width:210mm}.c2 .lab{height:59mm}.c2 .t{font-size:36pt}
+.c1{grid-template-columns:repeat(1,100mm);width:100mm}.c1 .lab{height:50mm;border:0;page-break-after:always}.c1 .t{font-size:30pt}
+@page{margin:0}
+@media print{#panel{display:none}body{background:#fff}.lab{border-color:#d1d5db}}
+</style></head><body>
+<div id="panel">
+  <h1>NCC locator labels</h1>
+  <div class="row"><div><label>PIN</label><input id="pin" type="password" inputmode="numeric"></div>
+  <div><label>&nbsp;</label><button id="load" style="margin:0">Load locators</button></div></div>
+  <div id="opts" style="display:none">
+    <div class="row"><div><label>Subinventory</label><select id="sub"></select></div>
+    <div><label>Aisle (first part of the locator)</label><select id="aisle"></select></div></div>
+    <div class="row"><div><label>From locator (optional)</label><input id="from" placeholder="A.1.A"></div>
+    <div><label>To locator (optional)</label><input id="to" placeholder="A.40.D"></div></div>
+    <label>Label size</label>
+    <select id="size"><option value="c3">A4 sheet, 24 labels per page (70 x 37 mm)</option><option value="c2">A4 sheet, 10 large labels per page (105 x 59 mm)</option><option value="c1">Label printer roll, 100 x 50 mm, one per label</option></select>
+    <button id="make">Make labels</button><button id="print" class="alt">Print</button>
+  </div>
+  <div id="msg"></div>
+</div>
+<div id="sheet"></div>
+<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
+<script>
+var API_URL = 'https://script.google.com/macros/s/AKfycbzCOlU6BzjPcZ-kvjZKOTjBM869sPI9NNEzjD8SddivJDJdvOApJyRtHpetj7nQDvo5/exec';
+var subs = [];
+function $(id) { return document.getElementById(id); }
+function parts(l) { return String(l).split('.').map(function (x) { return /^\d+$/.test(x) ? Number(x) : x; }); }
+function cmp(a, b) {
+  var x = parts(a), y = parts(b);
+  for (var i = 0; i < Math.max(x.length, y.length); i++) {
+    if (x[i] === y[i]) continue;
+    if (x[i] === undefined) return -1; if (y[i] === undefined) return 1;
+    if (typeof x[i] === 'number' && typeof y[i] === 'number') return x[i] - y[i];
+    return String(x[i]) < String(y[i]) ? -1 : 1;
+  }
+  return 0;
+}
+function cur() { return subs.filter(function (s) { return s.s === $('sub').value; })[0]; }
+function fillAisles() {
+  var s = cur(), seen = {}, h = '<option value="">All aisles</option>';
+  s.locs.forEach(function (l) { var a = l.split('.')[0]; if (!seen[a]) { seen[a] = 1; h += '<option>' + a + '</option>'; } });
+  $('aisle').innerHTML = h;
+}
+$('load').onclick = function () {
+  $('msg').textContent = 'Loading...';
+  fetch(API_URL + '?action=master&pin=' + encodeURIComponent($('pin').value)).then(function (x) { return x.json(); }).then(function (m) {
+    if (!m.ok) { $('msg').textContent = m.msg || 'Wrong PIN.'; return; }
+    subs = m.subs.filter(function (s) { return s.locs && s.locs.length; });
+    subs.forEach(function (s) { s.locs.sort(cmp); });
+    $('sub').innerHTML = subs.map(function (s) { return '<option value="' + s.s + '">' + s.s + ' (' + s.locs.length + ' locators)</option>'; }).join('');
+    fillAisles(); $('opts').style.display = ''; $('msg').textContent = '';
+  }).catch(function () { $('msg').textContent = 'Could not reach the sheet. Check the internet connection.'; });
+};
+$('sub').onchange = fillAisles;
+$('make').onclick = function () {
+  var s = cur(), a = $('aisle').value, f = $('from').value.trim().toUpperCase(), t = $('to').value.trim().toUpperCase();
+  var list = s.locs.filter(function (l) {
+    if (a && l.split('.')[0] !== a) return false;
+    if (f && cmp(l, f) < 0) return false;
+    if (t && cmp(l, t) > 0) return false;
+    return true;
+  });
+  if (list.length > 1500 && !confirm(list.length + ' labels. This is a large print job. Continue?')) return;
+  var sh = $('sheet'); sh.className = $('size').value; sh.innerHTML = '';
+  list.forEach(function (l) {
+    var d = document.createElement('div'); d.className = 'lab';
+    var sv = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    d.appendChild(sv);
+    var x = document.createElement('div'); x.className = 't'; x.textContent = l; d.appendChild(x);
+    var y = document.createElement('div'); y.className = 's'; y.textContent = s.s; d.appendChild(y);
+    sh.appendChild(d);
+    JsBarcode(sv, l, { format: 'CODE128B', displayValue: false, width: 3, height: 60, margin: 30 });
+    sv.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+    sv.setAttribute('viewBox', '0 0 ' + sv.getAttribute('width').replace('px', '') + ' ' + sv.getAttribute('height').replace('px', ''));
+    sv.removeAttribute('width'); sv.removeAttribute('height'); sv.style.transform = '';
+  });
+  $('msg').textContent = list.length + ' labels ready. Press Print and choose 100% scale (no "fit to page").';
+};
+$('print').onclick = function () { window.print(); };
+</script></body></html>
